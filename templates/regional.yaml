@@ -1,0 +1,653 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Regional stack deployed to BOTH regions by a CloudFormation StackSet. RegionRole=Primary builds the
+  full stack plus the global resources (Aurora global cluster, DynamoDB global table, S3 replication).
+  RegionRole=Secondary builds the warm standby (Aurora secondary cluster, minimum ASG).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Role and regions}
+        Parameters: [ProjectName, RegionRole, PrimaryRegion, SecondaryRegion, EnableReplication]
+      - Label: {default: Capacity}
+        Parameters: [InstanceType, MinSize, DesiredCapacity, MaxSize]
+      - Label: {default: Database}
+        Parameters: [DbInstanceClass, DbEngineVersion]
+      - Label: {default: Network and alerts}
+        Parameters: [VpcCidr, AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: dr-app
+    AllowedPattern: '^[a-z][a-z0-9-]{2,19}$'
+    Description: Lower-case prefix used in resource names. Must be identical in both regions.
+  RegionRole:
+    Type: String
+    AllowedValues: [Primary, Secondary]
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+  SecondaryRegion:
+    Type: String
+    Default: eu-west-1
+  EnableReplication:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Phase 2 switch (Primary only). The S3 replication rule needs the destination bucket to exist, so deploy
+      both regions with false first, then update the primary stack instance to true.
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/16$'
+    Description: Use different ranges per region (10.0.0.0/16 primary, 10.1.0.0/16 secondary).
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  MinSize:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  MaxSize:
+    Type: Number
+    Default: 6
+    MinValue: 1
+    Description: Keep MaxSize the same in both regions so the runbook only has to raise min and desired.
+  DbInstanceClass:
+    Type: String
+    Default: db.r6g.large
+    Description: >-
+      Aurora Global Database needs a supported class. Two instances run all month, so this is the biggest
+      cost item. Check the Aurora documentation before choosing a smaller class.
+  DbEngineVersion:
+    Type: String
+    Default: 8.0.mysql_aurora.3.08.2
+    Description: Must support Global Database in both regions (aws rds describe-db-engine-versions).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional. Receives this region's CloudWatch alarms.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Rules:
+  PrimaryRoleInPrimaryRegion:
+    RuleCondition: !Equals [!Ref RegionRole, Primary]
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', !Ref PrimaryRegion]
+        AssertDescription: RegionRole=Primary must be deployed in PrimaryRegion.
+  SecondaryRoleInSecondaryRegion:
+    RuleCondition: !Equals [!Ref RegionRole, Secondary]
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', !Ref SecondaryRegion]
+        AssertDescription: RegionRole=Secondary must be deployed in SecondaryRegion.
+
+Conditions:
+  IsPrimary: !Equals [!Ref RegionRole, Primary]
+  IsSecondary: !Equals [!Ref RegionRole, Secondary]
+  ReplicationOn: !And [!Condition IsPrimary, !Equals [!Ref EnableReplication, 'true']]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ------------------------------------------------------------ network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-vpc'}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway}
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 8, 8]]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-public-a'}]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 8, 8]]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-public-b'}]
+
+  DbSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 8, 8]]
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-db-a'}]
+
+  DbSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 8, 8]]
+      Tags: [{Key: Name, Value: !Sub '${ProjectName}-db-b'}]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicRouteAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+
+  PublicRouteAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Internet to the load balancer (HTTP)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Only the load balancer can reach the instances
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSecurityGroup}
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Only the application instances can reach Aurora
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref AppSecurityGroup}
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Aurora subnets (no route to the internet)
+      SubnetIds: [!Ref DbSubnetA, !Ref DbSubnetB]
+
+  # ------------------------------------------------------------ data: S3
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-data-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration: {Status: Enabled}   # required for replication
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      Tags: [{Key: Backup, Value: 'true'}]
+      ReplicationConfiguration: !If
+        - ReplicationOn
+        - Role: !GetAtt ReplicationRole.Arn
+          Rules:
+            - Id: replicate-everything
+              Status: Enabled
+              Priority: 1
+              Filter: {Prefix: ''}
+              DeleteMarkerReplication: {Status: Enabled}
+              Destination:
+                Bucket: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-data-${AWS::AccountId}-${SecondaryRegion}'
+                StorageClass: STANDARD
+        - !Ref 'AWS::NoValue'
+
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: IsPrimary
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: s3-replication
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetReplicationConfiguration, s3:ListBucket]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-data-${AWS::AccountId}-${PrimaryRegion}'
+              - Effect: Allow
+                Action: [s3:GetObjectVersionForReplication, s3:GetObjectVersionAcl, s3:GetObjectVersionTagging]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-data-${AWS::AccountId}-${PrimaryRegion}/*'
+              - Effect: Allow
+                Action: [s3:ReplicateObject, s3:ReplicateDelete, s3:ReplicateTags]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-data-${AWS::AccountId}-${SecondaryRegion}/*'
+
+  # ------------------------------------------------------------ data: DynamoDB global table
+  SessionsTable:
+    Type: AWS::DynamoDB::GlobalTable
+    Condition: IsPrimary
+    Properties:
+      TableName: !Sub '${ProjectName}-sessions'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+      StreamSpecification: {StreamViewType: NEW_AND_OLD_IMAGES}
+      Replicas:
+        - Region: !Ref PrimaryRegion
+          PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+          Tags: [{Key: Backup, Value: 'true'}]
+        - Region: !Ref SecondaryRegion
+          PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+          Tags: [{Key: Backup, Value: 'true'}]
+
+  # ------------------------------------------------------------ data: Aurora Global Database
+  AuroraKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub '${ProjectName} Aurora storage encryption (${RegionRole})'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'}
+            Action: 'kms:*'
+            Resource: '*'
+
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: IsPrimary
+    Properties:
+      Name: !Sub '${ProjectName}/aurora-master'
+      Description: Aurora master credentials, replicated to the secondary region
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "admin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\'
+      ReplicaRegions:
+        - Region: !Ref SecondaryRegion
+
+  PrimaryCluster:
+    Type: AWS::RDS::DBCluster
+    Condition: IsPrimary
+    DeletionPolicy: Delete
+    Properties:
+      DBClusterIdentifier: !Sub '${ProjectName}-primary'
+      Engine: aurora-mysql
+      EngineVersion: !Ref DbEngineVersion
+      MasterUsername: admin
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VpcSecurityGroupIds: [!Ref DbSecurityGroup]
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt AuroraKey.Arn
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      Tags: [{Key: Backup, Value: 'true'}]
+
+  PrimaryInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: IsPrimary
+    Properties:
+      Engine: aurora-mysql
+      DBClusterIdentifier: !Ref PrimaryCluster
+      DBInstanceClass: !Ref DbInstanceClass
+      PubliclyAccessible: false
+
+  GlobalCluster:
+    Type: AWS::RDS::GlobalCluster
+    Condition: IsPrimary
+    DependsOn: PrimaryInstance
+    Properties:
+      GlobalClusterIdentifier: !Sub '${ProjectName}-global'
+      SourceDBClusterIdentifier: !GetAtt PrimaryCluster.DBClusterArn
+      DeletionProtection: false
+
+  SecondaryCluster:
+    Type: AWS::RDS::DBCluster
+    Condition: IsSecondary
+    DeletionPolicy: Delete
+    Properties:
+      DBClusterIdentifier: !Sub '${ProjectName}-secondary'
+      Engine: aurora-mysql
+      EngineVersion: !Ref DbEngineVersion
+      GlobalClusterIdentifier: !Sub '${ProjectName}-global'
+      SourceRegion: !Ref PrimaryRegion
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VpcSecurityGroupIds: [!Ref DbSecurityGroup]
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt AuroraKey.Arn
+      DeletionProtection: false
+      Tags: [{Key: Backup, Value: 'true'}]
+
+  SecondaryInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: IsSecondary
+    Properties:
+      Engine: aurora-mysql
+      DBClusterIdentifier: !Ref SecondaryCluster
+      DBInstanceClass: !Ref DbInstanceClass
+      PubliclyAccessible: false
+
+  # ------------------------------------------------------------ compute
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: app-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-sessions'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${DataBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Arn: !GetAtt InstanceProfile.Arn}
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true   # no NAT gateway: instances reach dnf and AWS APIs directly
+            Groups: [!Ref AppSecurityGroup]
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -x
+                dnf install -y python3-boto3 || true
+                mkdir -p /opt/dr-app
+                cat > /etc/dr-app.env <<ENVEOF
+                APP_REGION=${AWS::Region}
+                APP_ROLE=${RegionRole}
+                DB_HOST=${DbHost}
+                TABLE_NAME=${ProjectName}-sessions
+                ENVEOF
+                cat > /opt/dr-app/app.py <<'PYEOF'
+                import json
+                import os
+                import socket
+                import time
+                import urllib.request
+                from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+                REGION = os.environ["APP_REGION"]
+                ROLE = os.environ["APP_ROLE"]
+                DB_HOST = os.environ["DB_HOST"]
+                TABLE = os.environ["TABLE_NAME"]
+
+
+                def imds(path):
+                    try:
+                        req = urllib.request.Request("http://169.254.169.254/latest/api/token", method="PUT",
+                                                     headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"})
+                        token = urllib.request.urlopen(req, timeout=1).read().decode()
+                        req = urllib.request.Request("http://169.254.169.254/latest/meta-data/" + path,
+                                                     headers={"X-aws-ec2-metadata-token": token})
+                        return urllib.request.urlopen(req, timeout=1).read().decode()
+                    except Exception:
+                        return "unknown"
+
+
+                INSTANCE = imds("instance-id")
+                ZONE = imds("placement/availability-zone")
+
+
+                def db_reachable():
+                    try:
+                        socket.create_connection((DB_HOST, 3306), timeout=2).close()
+                        return True
+                    except OSError:
+                        return False
+
+
+                def dynamodb_heartbeat():
+                    try:
+                        import boto3
+                        table = boto3.resource("dynamodb", region_name=REGION).Table(TABLE)
+                        table.put_item(Item={"pk": "heartbeat#" + REGION, "ts": int(time.time()), "instance": INSTANCE})
+                        return "Item" in table.get_item(Key={"pk": "heartbeat#" + REGION}, ConsistentRead=True)
+                    except Exception:
+                        return False
+
+
+                class Handler(BaseHTTPRequestHandler):
+                    def reply(self, status, body, ctype="application/json"):
+                        data = body.encode()
+                        self.send_response(status)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                    def do_GET(self):
+                        if self.path.startswith("/health"):
+                            ok = db_reachable()
+                            self.reply(200 if ok else 503, json.dumps({"healthy": ok, "database": ok}))
+                        elif self.path.startswith("/info"):
+                            self.reply(200, json.dumps({"region": REGION, "role": ROLE, "instance": INSTANCE, "zone": ZONE,
+                                                        "database": db_reachable(), "dynamodb": dynamodb_heartbeat()}))
+                        else:
+                            page = ("<h1>Disaster recovery demo</h1><p>Served from <b>%s</b> (%s), instance %s in %s.</p>"
+                                    "<p><a href='/info'>/info</a> shows dependency checks.</p>") % (REGION, ROLE, INSTANCE, ZONE)
+                            self.reply(200, page, "text/html")
+
+                    def log_message(self, *args):
+                        pass
+
+
+                ThreadingHTTPServer(("0.0.0.0", 80), Handler).serve_forever()
+                PYEOF
+                cat > /etc/systemd/system/dr-app.service <<'UNITEOF'
+                [Unit]
+                Description=DR demo app
+                After=network-online.target
+                [Service]
+                EnvironmentFile=/etc/dr-app.env
+                ExecStart=/usr/bin/python3 /opt/dr-app/app.py
+                Restart=always
+                [Install]
+                WantedBy=multi-user.target
+                UNITEOF
+                systemctl daemon-reload
+                systemctl enable --now dr-app
+              - DbHost: !If
+                  - IsPrimary
+                  - !GetAtt PrimaryCluster.Endpoint.Address
+                  - !GetAtt SecondaryCluster.ReadEndpoint.Address
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: {HttpCode: '200'}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: Listener
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-asg'
+      VPCZoneIdentifier: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 240
+      TargetGroupARNs: [!Ref TargetGroup]
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-${RegionRole}', PropagateAtLaunch: true}
+        - {Key: Backup, Value: 'true', PropagateAtLaunch: true}
+
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ASGAverageCPUUtilization}
+        TargetValue: 50
+
+  # ------------------------------------------------------------ backup vault (plan lives in backup.yaml)
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    Properties:
+      BackupVaultName: !Sub '${ProjectName}-vault'
+
+  # ------------------------------------------------------------ monitoring
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  NoHealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${RegionRole}-no-healthy-hosts'
+      AlarmDescription: The load balancer has no healthy targets in this region
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - {Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName}
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ReplicationLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsSecondary
+    Properties:
+      AlarmName: !Sub '${ProjectName}-aurora-global-lag'
+      AlarmDescription: Aurora Global Database replication lag above 1 second (your RPO target)
+      Namespace: AWS/RDS
+      MetricName: AuroraGlobalDBReplicationLag
+      Dimensions:
+        - {Name: DBClusterIdentifier, Value: !Ref SecondaryCluster}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+Outputs:
+  AlbDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  AlbHostedZoneId:
+    Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
+  AsgName:
+    Value: !Ref AutoScalingGroup
+  DataBucketName:
+    Value: !Ref DataBucket
+  VaultName:
+    Value: !Ref BackupVault
+  VpcId:
+    Value: !Ref Vpc
+  ClusterIdentifier:
+    Value: !If [IsPrimary, !Ref PrimaryCluster, !Ref SecondaryCluster]
+  ClusterArn:
+    Value: !If [IsPrimary, !GetAtt PrimaryCluster.DBClusterArn, !GetAtt SecondaryCluster.DBClusterArn]
+  GlobalClusterId:
+    Condition: IsPrimary
+    Value: !Ref GlobalCluster
+  DbSecretArn:
+    Condition: IsPrimary
+    Value: !Ref DbSecret

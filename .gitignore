@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.DS_Store
+*.pem
+*.key
+vpn-config*.xml
+
+frontend/config.json
+node_modules/
+.aws-sam/

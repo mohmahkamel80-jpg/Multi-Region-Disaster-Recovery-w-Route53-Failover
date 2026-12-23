@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Failover automation in the DR region (eu-west-1): EventBridge rule on the default bus, the runbook Lambda
+  (scale the standby ASG, promote the Aurora secondary) and an SNS topic. Lives in the DR region on purpose,
+  so it does not depend on the failed region. Deploy with sam build and sam deploy.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: dr-app
+  PrimaryHealthCheckId:
+    Type: String
+    Description: Output PrimaryHealthCheckId of the dns stack. The runbook uses it to double-check the alarm.
+  AutoFailover:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: false means the alarm only sends a notification and a human invokes the runbook.
+  DryRun:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: true logs what would happen without scaling or promoting anything (for rehearsals).
+  TargetMin:
+    Type: Number
+    Default: 2
+  TargetDesired:
+    Type: Number
+    Default: 2
+  TargetMax:
+    Type: Number
+    Default: 6
+  NotificationEmail:
+    Type: String
+    Default: ''
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  FailoverTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-failover'
+
+  FailoverEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref FailoverTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  FailoverFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: FailoverLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-failover'
+      Description: Runbook, scales the standby ASG and promotes the Aurora secondary cluster
+      CodeUri: ../src/failover/
+      Handler: failover.handler
+      Runtime: python3.12
+      Architectures: [arm64]
+      Timeout: 120
+      Environment:
+        Variables:
+          GLOBAL_CLUSTER_ID: !Sub '${ProjectName}-global'
+          SECONDARY_CLUSTER_ARN: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${ProjectName}-secondary'
+          ASG_NAME: !Sub '${ProjectName}-asg'
+          TARGET_MIN: !Ref TargetMin
+          TARGET_DESIRED: !Ref TargetDesired
+          TARGET_MAX: !Ref TargetMax
+          PRIMARY_HEALTH_CHECK_ID: !Ref PrimaryHealthCheckId
+          TOPIC_ARN: !Ref FailoverTopic
+          AUTO_FAILOVER: !Ref AutoFailover
+          DRY_RUN: !Ref DryRun
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: [rds:DescribeGlobalClusters, autoscaling:DescribeAutoScalingGroups]
+              Resource: '*'
+            - Effect: Allow
+              Action: rds:FailoverGlobalCluster
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:rds::${AWS::AccountId}:global-cluster:${ProjectName}-global'
+                - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${ProjectName}-secondary'
+            - Effect: Allow
+              Action: autoscaling:UpdateAutoScalingGroup
+              Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${ProjectName}-asg'
+            - Effect: Allow
+              Action: route53:GetHealthCheckStatus
+              Resource: !Sub 'arn:${AWS::Partition}:route53:::healthcheck/${PrimaryHealthCheckId}'
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref FailoverTopic
+
+  FailoverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-failover'
+      RetentionInDays: 30
+
+  AlarmRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: The primary-unhealthy alarm forwarded from us-east-1 starts the failover runbook
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        detail:
+          alarmName: [!Sub '${ProjectName}-primary-unhealthy']
+      Targets:
+        - Id: failover
+          Arn: !GetAtt FailoverFunction.Arn
+
+  AlarmRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FailoverFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AlarmRule.Arn
+
+Outputs:
+  FunctionName:
+    Value: !Ref FailoverFunction
+  TopicArn:
+    Value: !Ref FailoverTopic

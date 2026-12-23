@@ -1,0 +1,46 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  One-time bootstrap for self-managed CloudFormation StackSets in a single account: the administration
+  role and the execution role (the account is both administrator and target). Deploy once, in any region
+  (IAM is global).
+
+Resources:
+  StackSetAdministrationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: AWSCloudFormationStackSetAdministrationRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudformation.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AssumeExecutionRole
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AWSCloudFormationStackSetExecutionRole'
+
+  StackSetExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: AWSCloudFormationStackSetExecutionRole
+      # AdministratorAccess keeps the lab simple. For real use, scope this to the services the
+      # regional template creates (EC2, ELB, RDS, S3, DynamoDB, IAM, KMS, Secrets Manager, Backup...).
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt StackSetAdministrationRole.Arn}
+            Action: sts:AssumeRole
+
+Outputs:
+  AdministrationRoleArn:
+    Value: !GetAtt StackSetAdministrationRole.Arn
+  ExecutionRoleName:
+    Value: !Ref StackSetExecutionRole

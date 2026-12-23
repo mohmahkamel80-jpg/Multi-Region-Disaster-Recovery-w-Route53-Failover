@@ -1,0 +1,201 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Route 53 failover routing for the DR stack: HTTP health checks on both load balancers, PRIMARY and SECONDARY
+  records, and the alarm plus EventBridge rule that forward a primary failure to the DR region. Deploy in
+  us-east-1 (Route 53 health check metrics only exist there) after the regional stacks.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: dr-app
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+  RecordName:
+    Type: String
+    Description: Fully qualified name inside the hosted zone, for example app.example.com
+  RecordMode:
+    Type: String
+    Default: CNAME
+    AllowedValues: [CNAME, Alias]
+    Description: >-
+      CNAME lets you choose the TTL (and cannot be used at the zone apex). Alias has a fixed 60 s answer
+      TTL, can sit at the apex, and its queries are free.
+  Ttl:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 86400
+    Description: TTL of the CNAME records. Ignored in Alias mode.
+  HealthCheckInterval:
+    Type: Number
+    Default: 10
+    AllowedValues: [10, 30]
+    Description: 10 s is the fast interval (small extra charge per check).
+  FailureThreshold:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+  PrimaryAlbDnsName:
+    Type: String
+  PrimaryAlbHostedZoneId:
+    Type: String
+  SecondaryAlbDnsName:
+    Type: String
+  SecondaryAlbHostedZoneId:
+    Type: String
+  AutomationRegion:
+    Type: String
+    Default: eu-west-1
+    Description: Region whose default event bus receives the failure event (the DR region).
+
+Rules:
+  RequireUsEast1:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-1]
+        AssertDescription: Route 53 health check metrics are published in us-east-1 only.
+
+Conditions:
+  UseAlias: !Equals [!Ref RecordMode, Alias]
+  UseCname: !Equals [!Ref RecordMode, CNAME]
+
+Resources:
+  PrimaryHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: HTTP
+        FullyQualifiedDomainName: !Ref PrimaryAlbDnsName
+        Port: 80
+        ResourcePath: /health
+        RequestInterval: !Ref HealthCheckInterval
+        FailureThreshold: !Ref FailureThreshold
+      HealthCheckTags:
+        - {Key: Name, Value: !Sub '${ProjectName}-primary'}
+
+  SecondaryHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: HTTP
+        FullyQualifiedDomainName: !Ref SecondaryAlbDnsName
+        Port: 80
+        ResourcePath: /health
+        RequestInterval: !Ref HealthCheckInterval
+        FailureThreshold: !Ref FailureThreshold
+      HealthCheckTags:
+        - {Key: Name, Value: !Sub '${ProjectName}-secondary'}
+
+  PrimaryCnameRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: UseCname
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: CNAME
+      TTL: !Ref Ttl
+      SetIdentifier: primary
+      Failover: PRIMARY
+      HealthCheckId: !Ref PrimaryHealthCheck
+      ResourceRecords: [!Ref PrimaryAlbDnsName]
+
+  SecondaryCnameRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: UseCname
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: CNAME
+      TTL: !Ref Ttl
+      SetIdentifier: secondary
+      Failover: SECONDARY
+      HealthCheckId: !Ref SecondaryHealthCheck
+      ResourceRecords: [!Ref SecondaryAlbDnsName]
+
+  PrimaryAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: UseAlias
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: A
+      SetIdentifier: primary
+      Failover: PRIMARY
+      HealthCheckId: !Ref PrimaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref PrimaryAlbDnsName
+        HostedZoneId: !Ref PrimaryAlbHostedZoneId
+        EvaluateTargetHealth: true
+
+  SecondaryAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: UseAlias
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: A
+      SetIdentifier: secondary
+      Failover: SECONDARY
+      HealthCheckId: !Ref SecondaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref SecondaryAlbDnsName
+        HostedZoneId: !Ref SecondaryAlbHostedZoneId
+        EvaluateTargetHealth: true
+
+  PrimaryUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-primary-unhealthy'
+      AlarmDescription: Route 53 health checkers report the primary region as unhealthy
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - {Name: HealthCheckId, Value: !Ref PrimaryHealthCheck}
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+
+  ForwardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: put-events-in-dr-region
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AutomationRegion}:${AWS::AccountId}:event-bus/default'
+
+  ForwardRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Forward the primary-unhealthy alarm to the DR region
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        detail:
+          alarmName: [!Ref PrimaryUnhealthyAlarm]
+      Targets:
+        - Id: dr-region-bus
+          Arn: !Sub 'arn:${AWS::Partition}:events:${AutomationRegion}:${AWS::AccountId}:event-bus/default'
+          RoleArn: !GetAtt ForwardRole.Arn
+
+Outputs:
+  PrimaryHealthCheckId:
+    Value: !Ref PrimaryHealthCheck
+  SecondaryHealthCheckId:
+    Value: !Ref SecondaryHealthCheck
+  AlarmName:
+    Value: !Ref PrimaryUnhealthyAlarm
+  AppName:
+    Value: !Ref RecordName

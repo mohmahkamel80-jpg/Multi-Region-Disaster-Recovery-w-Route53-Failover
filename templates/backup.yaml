@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Central AWS Backup plan in the primary region. Backs up every resource tagged Backup=true (Aurora, DynamoDB,
+  S3, and the EC2 volumes the ASG tags) daily and weekly and copies each recovery point to the vault in the
+  secondary region. Deploy after the regional stacks (the vaults are created there).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: dr-app
+  SecondaryRegion:
+    Type: String
+    Default: eu-west-1
+  DailyRetentionDays:
+    Type: Number
+    Default: 35
+  WeeklyRetentionDays:
+    Type: Number
+    Default: 90
+
+Resources:
+  BackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: backup.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSBackupServiceRolePolicyForS3Backup'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSBackupServiceRolePolicyForS3Restore'
+
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub '${ProjectName}-plan'
+        BackupPlanRule:
+          - RuleName: daily
+            TargetBackupVault: !Sub '${ProjectName}-vault'
+            ScheduleExpression: cron(0 5 * * ? *)
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 180
+            Lifecycle: {DeleteAfterDays: !Ref DailyRetentionDays}
+            CopyActions:
+              - DestinationBackupVaultArn: !Sub 'arn:${AWS::Partition}:backup:${SecondaryRegion}:${AWS::AccountId}:backup-vault:${ProjectName}-vault'
+                Lifecycle: {DeleteAfterDays: !Ref DailyRetentionDays}
+          - RuleName: weekly
+            TargetBackupVault: !Sub '${ProjectName}-vault'
+            ScheduleExpression: cron(0 6 ? * SUN *)
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 360
+            Lifecycle: {DeleteAfterDays: !Ref WeeklyRetentionDays}
+            CopyActions:
+              - DestinationBackupVaultArn: !Sub 'arn:${AWS::Partition}:backup:${SecondaryRegion}:${AWS::AccountId}:backup-vault:${ProjectName}-vault'
+                Lifecycle: {DeleteAfterDays: !Ref WeeklyRetentionDays}
+
+  BackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: tagged-backup-true
+        IamRoleArn: !GetAtt BackupRole.Arn
+        ListOfTags:
+          - ConditionType: STRINGEQUALS
+            ConditionKey: Backup
+            ConditionValue: 'true'
+
+Outputs:
+  BackupPlanId:
+    Value: !Ref BackupPlan
